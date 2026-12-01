@@ -26,7 +26,7 @@ import { build } from 'vite';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
 import { createServer, type Server } from 'node:http';
 import type { QuoteRefreshResult, QuotesFile } from '../../src/shared/types';
-import { syntheticIndexChart } from '../fixtures/syntheticIndexHistory';
+import { syntheticIndexChart, weekdays } from '../fixtures/syntheticIndexHistory';
 import { VTI_FIXTURE_TEXT, driveSeedFiles } from './driveFixtures';
 import { mountQuoteProxy, type MountedProxy } from './quoteProxyAdapter';
 import { serveStatic, type StaticServer } from './staticServer';
@@ -35,18 +35,43 @@ const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
 const distUi = path.join(repoRoot, 'dist', 'ui');
 
 /**
- * Ten years of ^GSPC closes, stepped so each window's answer is a round
- * number: 12 months 6000 → 6600 (+10.0%), 3 years 5000 → (+32.0%), 5 years
- * 4000 → (+65.0%).
+ * Ten years of ^GSPC closes up to today, stepped around THIS MONTH'S START so
+ * each month-end window's answer is a round number whatever the date the lane
+ * runs: 12 months 6000 → 6600 (+10.0%), 3 years 5000 → (+32.0%), 5 years
+ * 4000 → (+65.0%). Every close this month is 9999 — any of them reaching a
+ * card would show at once (the Dashboard is month-end only, 2026-12-01).
  */
+const MONTH_START = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'America/New_York',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+})
+  .format(new Date())
+  .slice(0, 7)
+  .concat('-01');
+const yearsBack = (ymd: string, n: number) => `${Number(ymd.slice(0, 4)) - n}${ymd.slice(4)}`;
+const TODAY = new Date().toISOString().slice(0, 10);
 const GSPC_HISTORY_TEXT = JSON.stringify(
   syntheticIndexChart({
-    from: '2016-11-21',
-    to: '2026-11-20',
+    from: yearsBack(MONTH_START, 10),
+    to: TODAY > MONTH_START ? TODAY : MONTH_START,
     close: (d) =>
-      d < '2021-12-01' ? 4000 : d < '2023-12-01' ? 5000 : d < '2025-12-01' ? 6000 : 6600,
+      d < yearsBack(MONTH_START, 5)
+        ? 4000
+        : d < yearsBack(MONTH_START, 3)
+          ? 5000
+          : d < yearsBack(MONTH_START, 1)
+            ? 6000
+            : d < MONTH_START
+              ? 6600
+              : 9999,
   }),
 );
+/** The last weekday before this month — the close every window ends on. */
+const LAST_CLOSE = weekdays(yearsBack(MONTH_START, 1), MONTH_START)
+  .filter((d) => d < MONTH_START)
+  .pop()!;
 
 /** The seeded quote's fetchedAt — what a successful refresh must move. */
 const SEEDED_FETCHED_AT = '2026-08-28T12:00:00.000Z';
@@ -222,8 +247,16 @@ describe('quote proxy e2e: local mode, real handler, fixture upstream', () => {
     const market = page.getByRole('region', { name: 'The market, last 12 months' });
     await expect.poll(() => market.innerText(), { timeout: 60_000 }).toContain('Up 10.0%');
     const text = await market.innerText();
-    expect(text).toContain('Nov 20, 2025 → Nov 20, 2026');
-    expect(text).toMatch(/\b(EDT|EST)\b/);
+    const fmt = (ymd: string) =>
+      new Date(`${ymd}T12:00:00Z`).toLocaleDateString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+        timeZone: 'UTC',
+      });
+    expect(text).toContain(`→ ${fmt(LAST_CLOSE)}`);
+    expect(text).toContain('Updated monthly');
+    expect(text).not.toContain('9999');
     expect(await page.getByRole('region', { name: 'The market, last 3 years' }).innerText()).toContain(
       '+32.0%',
     );

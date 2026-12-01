@@ -11,7 +11,7 @@ import {
 } from '../../shared/marketIndex';
 import { MAX_SPEND_HI } from '../../engine/solvers';
 import { purchaseDate } from '../../engine/housingPlan';
-import type { Scenario } from '../../shared/types';
+import { ENGINE_VERSION, type NetWorthSnapshot, type Scenario } from '../../shared/types';
 import { formatUSD } from '../../shared/util';
 
 /** localStorage key for the cached S&P 500 history — market data, per browser. */
@@ -39,6 +39,59 @@ export function readHistoryCache(raw: string | null): IndexHistory | null {
   } catch {
     return null;
   }
+}
+
+/*
+ * MONTH-END ONLY (the owner's ask, 2026-12-01). Any number recomputed daily
+ * leaks the day's market to anyone who remembers yesterday's: 7.x% then 8.7%
+ * says "up 1% today". So every figure on the Dashboard is measured at the
+ * last month-end and holds still for the whole of the following month.
+ */
+
+/** 'YYYY-MM-01' of the month `now` falls in, on the market's (Eastern) calendar. */
+export function currentMonthStartEt(now: Date): string {
+  const ymd = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/New_York',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(now);
+  return `${ymd.slice(0, 7)}-01`;
+}
+
+/** The closes up to and including the last trading day before this month. */
+export function closesToMonthEnd(closes: readonly DailyClose[], now: Date): DailyClose[] {
+  const cutoff = currentMonthStartEt(now);
+  return closes.filter((c) => c[0] < cutoff);
+}
+
+/** Midnight on the 1st of `d`'s month, on the owner's own calendar. */
+function localMonthStart(d: Date): number {
+  return new Date(d.getFullYear(), d.getMonth(), 1).getTime();
+}
+
+/**
+ * The snapshot whose score the Dashboard shows: the LAST scored row taken
+ * before this month began (on the current engine — a score from another one
+ * is not comparable). With none, the FIRST scored row of this month: a new
+ * household gets a figure, and it still holds still until the month turns.
+ */
+export function monthEndScoredSnapshot(
+  snapshots: readonly NetWorthSnapshot[],
+  now: Date,
+): NetWorthSnapshot | null {
+  const start = localMonthStart(now);
+  const scored = snapshots
+    .filter((s) => s.score !== undefined && s.score.engineVersion === ENGINE_VERSION)
+    .sort((a, b) => Date.parse(a.takenAt) - Date.parse(b.takenAt));
+  const before = scored.filter((s) => Date.parse(s.takenAt) < start);
+  if (before.length > 0) return before[before.length - 1];
+  return scored[0] ?? null;
+}
+
+/** "Nov 30" — the day a snapshot was taken, on the owner's calendar. */
+export function formatSnapshotDay(takenAt: string): string {
+  return new Date(takenAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
 }
 
 /** The headline window and the zoom-outs, each null where history runs short. */

@@ -2973,3 +2973,24 @@ Three reports from the owner, the morning after:
   for code that never starts. The IndexedDB open gained the `onblocked` it never
   had. Prime suspect without the trace: a data folder in iCloud Drive whose
   files macOS has offloaded — the file read waits on the download.
+
+## Folder access that stalls, and a Dashboard that holds still (2026-11-27 → 12-01)
+
+- **Chrome stopped answering about the saved folder.** On both laptops
+  `queryPermission` never settled, and a fresh pick "saved" but read back as
+  never saved. Now: the permission query is bounded (3 s → Reconnect screen,
+  which still boots on its own if a late answer says granted); a second boot
+  after the chooser or Reconnect is traced too; IndexedDB writes wait for the
+  COMMIT, not just the put; the folder pointer commits apart from the
+  remembered-folders list (which carries every old handle); and a pick the
+  browser fails to keep is used for the rest of the visit, with the reason
+  logged. Fixed in practice by a full Chrome restart.
+- **Month-end only.** A 12-month figure recomputed daily leaks the day's move
+  to anyone who remembers yesterday's (7.x% → 8.7% = "up 1% today"). Every
+  Dashboard figure is now measured at the last month-end and holds still all
+  month: the market windows end at the last close before this month (Eastern
+  calendar), and the plan score and the monthly spend are READ from the last
+  scored net-worth row before this month on the current engine — not run on
+  today's prices. A household with no such row gets its first row of this
+  month, which also holds still. The daily snapshot continues, so the Net worth
+  page keeps the daily ledger. Supersedes 2026-11-21's "today's prices" score.

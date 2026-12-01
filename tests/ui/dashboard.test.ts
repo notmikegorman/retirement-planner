@@ -195,14 +195,16 @@ describe('the page keeps its promises (source scan)', () => {
     expect(dashCss).not.toContain('--bad');
   });
 
-  it('scores with the Plan page’s own final run — same request, same number', () => {
-    expect(page).toContain('scenario: scenarioForPlainRun(plan),');
-    expect(page).toContain('...finalRunParams(profile.settings),');
-    // Formatted exactly as the Plan page's verdict formats it.
-    expect(page).toContain('formatPct(m.result.success, 1)');
-    // After today's prices: the run is started only once the snapshot settled.
+  it('never measures on today’s prices: the plan figures are read from the month-end row', () => {
     const measure = page.slice(page.indexOf('function usePlanMeasure'));
-    expect(measure.indexOf('ensureTodaysSnapshot')).toBeLessThan(measure.indexOf('api.startRun'));
+    expect(measure).not.toContain('api.startRun');
+    expect(page).toContain('monthEndScoredSnapshot(snapshots, new Date())');
+    expect(page).toContain('formatPct(score.success, 1)');
+    expect(page).toContain('spendFromSolve(spendYearly)');
+    // The market windows are cut at the month-end too.
+    expect(page).toContain('marketWindows(closesToMonthEnd(history.closes, new Date()))');
+    // The ledger stays daily.
+    expect(measure).toContain('ensureTodaysSnapshot');
   });
 
   it('lays out the owner’s cards: two large, three small, two inputs', () => {
@@ -210,15 +212,13 @@ describe('the page keeps its promises (source scan)', () => {
       (m) => `${m[1]}:${m[2]}`,
     );
     expect(order).toEqual([
-      'large:S&P 500 · last 12 months',
+      'large:S&P 500 · 12 months to month-end',
       'large:Retirement plan',
       'small:S&P 500 · ${years} years',
       'small:The plan supports',
     ]);
     expect(page).toMatch(/size="input"\s+label="Retirement"/);
     expect(page).toMatch(/size="input"\s+label="Next house"/);
-    // The spend is the scorer's own max-spend request, so today's solve is a cache hit.
-    expect(page).toContain("scenario: { ...scenarioForPlainRun(plan), solver: { type: 'max_spend' } },");
     expect(page).toContain('{ years: 3, r: three }');
     expect(page).toContain('{ years: 5, r: five }');
   });
@@ -240,5 +240,51 @@ describe('the page keeps its promises (source scan)', () => {
     const app = read('../../src/ui/App.tsx');
     expect(app).not.toContain('MarketTicker');
     expect(app).toContain("{page === 'dashboard' && <DashboardPage {...props} />}");
+  });
+});
+
+describe('month-end only — no figure moves with today’s market', () => {
+  it('cuts the closes at the last trading day before this month (Eastern calendar)', async () => {
+    const { closesToMonthEnd, currentMonthStartEt } = await import('../../src/ui/pages/dashboardLogic');
+    // 03:00 UTC on Dec 1 is still Nov 30 in New York.
+    expect(currentMonthStartEt(new Date('2026-12-01T03:00:00Z'))).toBe('2026-11-01');
+    expect(currentMonthStartEt(new Date('2026-12-01T15:00:00Z'))).toBe('2026-12-01');
+    const closes: Array<[string, number]> = [
+      ['2026-11-27', 100],
+      ['2026-11-30', 101],
+      ['2026-12-01', 102],
+    ];
+    expect(closesToMonthEnd(closes, new Date('2026-12-01T15:00:00Z')).map((c) => c[0])).toEqual([
+      '2026-11-27',
+      '2026-11-30',
+    ]);
+  });
+
+  it('reads the last scored row before this month, on the current engine', async () => {
+    const { monthEndScoredSnapshot } = await import('../../src/ui/pages/dashboardLogic');
+    const { ENGINE_VERSION } = await import('../../src/shared/types');
+    const row = (id: string, takenAt: string, engineVersion = ENGINE_VERSION, scored = true) =>
+      ({
+        id,
+        takenAt,
+        total: 0,
+        homeValue: 0,
+        accounts: [],
+        prices: {},
+        ...(scored ? { score: { success: 0.9, engineVersion } } : {}),
+      }) as unknown as import('../../src/shared/types').NetWorthSnapshot;
+    const now = new Date(2026, 11, 15, 12); // Dec 15, local
+    const rows = [
+      row('oct', new Date(2026, 9, 31, 9).toISOString()),
+      row('nov28', new Date(2026, 10, 28, 9).toISOString()),
+      row('nov30-old-engine', new Date(2026, 10, 30, 9).toISOString(), '0.0.1'),
+      row('nov30-unscored', new Date(2026, 10, 30, 10).toISOString(), ENGINE_VERSION, false),
+      row('dec1', new Date(2026, 11, 1, 9).toISOString()),
+      row('dec14', new Date(2026, 11, 14, 9).toISOString()),
+    ];
+    expect(monthEndScoredSnapshot(rows, now)?.id).toBe('nov28');
+    // A household with nothing before this month: its FIRST row this month, which holds still.
+    expect(monthEndScoredSnapshot(rows.slice(4), now)?.id).toBe('dec1');
+    expect(monthEndScoredSnapshot([], now)).toBeNull();
   });
 });

@@ -31,6 +31,15 @@
  *     net worth itself is not shown: it is a dollar figure that moves with
  *     the news, which is the very thing this page exists to step back from.
  *
+ * MONTH-END ONLY (2026-12-01) — this overrides the "today's prices" wording
+ * above. The owner remembered yesterday's 12-month figure (7.x%), saw 8.7%
+ * today, and so learned the day's move: any figure recomputed daily leaks it.
+ * So the market windows end at the last close BEFORE this month
+ * (closesToMonthEnd), and the score and the spend are read from the last
+ * scored net-worth row before this month (monthEndScoredSnapshot) instead of
+ * being run here. Every figure holds still for a month. Today's snapshot is
+ * still taken on arrival, so the ledger stays daily on the Net worth page.
+ *
  * THE CARDS (the owner's layout, 2026-11-21, plus 2026-11-26's inputs row):
  * the 12-month move and the plan score large across the top; 3 years, 5 years
  * and the monthly spend the plan supports in the middle; and the plan's two
@@ -51,7 +60,6 @@ import {
   HistoryTooShortError,
   SP500_SYMBOL,
   formatCloseDate,
-  formatEtTimestamp,
   formatSignedPct,
   indexRefreshDecision,
   parseIndexHistory,
@@ -61,13 +69,10 @@ import {
 import {
   type NetWorthSnapshot,
   type Profile,
-  type RunResult,
   type Scenario,
 } from '../../shared/types';
 import { formatPct, formatUSD } from '../../shared/util';
-import { api, pollRun } from '../api';
-import { scenarioForPlainRun } from '../components/results/resultsData';
-import { finalRunParams } from '../components/workbench/workbenchLogic';
+import { api } from '../api';
 import { ensureTodaysSnapshot } from '../dailySnapshot';
 import { DASHBOARD_FIRST_RUN, simulationReadiness } from '../firstRun';
 import type { PageProps } from '../nav';
@@ -75,7 +80,10 @@ import { ModuleBanner } from '../modules/ModuleBanner';
 import { QUOTE_PROXY_STORAGE_KEY, resolveQuoteProxyUrl } from '../local/proxyQuoteFetcher';
 import {
   HISTORY_CACHE_KEY,
+  closesToMonthEnd,
+  formatSnapshotDay,
   marketWindows,
+  monthEndScoredSnapshot,
   monthlyFromYearly,
   nextHouse,
   readHistoryCache,
@@ -218,16 +226,19 @@ function windowRange(r: TrailingReturn | null): string | null {
   return r === null ? null : `${formatCloseDate(r.from[0])} → ${formatCloseDate(r.to[0])}`;
 }
 
-/** Everything the plan cards need, loaded and measured once per visit. */
+/**
+ * Everything the plan cards need. The score and the spend are READ from the
+ * month-end net-worth row (monthEndScoredSnapshot), never run here: a figure
+ * recomputed on today's prices would leak today's market. Today's snapshot is
+ * still taken on arrival — the ledger stays daily — and the page polls while
+ * it scores, so a brand-new household's first figure arrives without a reload.
+ */
 function usePlanMeasure(): {
   gated: boolean;
   loadError: string | null;
-  result: RunResult | null;
-  progress: number | null;
-  runError: string | null;
   refreshError: string | null;
-  spend: SpendAnswer | null;
-  spendProgress: number | null;
+  anchor: NetWorthSnapshot | null;
+  scoring: boolean;
   plan: Scenario | null;
 } {
   const [snapshots, setSnapshots] = useState<NetWorthSnapshot[] | null>(null);
@@ -235,12 +246,7 @@ function usePlanMeasure(): {
   const [plan, setPlan] = useState<Scenario | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [refreshError, setRefreshError] = useState<string | null>(null);
-  const [runError, setRunError] = useState<string | null>(null);
-  const [result, setResult] = useState<RunResult | null>(null);
-  const [progress, setProgress] = useState<number | null>(null);
   const [scoring, setScoring] = useState<string[]>([]);
-  const [spend, setSpend] = useState<SpendAnswer | null>(null);
-  const [spendProgress, setSpendProgress] = useState<number | null>(null);
   const started = useRef(false);
   const alive = useRef(true);
   // Set on EVERY mount, not only at creation: StrictMode's dev double-mount
@@ -255,9 +261,10 @@ function usePlanMeasure(): {
 
   const loadLedger = useCallback(async () => {
     try {
-      setSnapshots(await api.getNetWorth());
+      const list = await api.getNetWorth();
+      if (alive.current) setSnapshots(list);
     } catch {
-      // The spend card degrades; the score does not depend on the ledger.
+      // Keep what is shown; the next poll tries again.
     }
   }, []);
 
@@ -302,13 +309,9 @@ function usePlanMeasure(): {
   const gated = profile !== null && simulationReadiness(profile).state === 'no-accounts';
 
   useEffect(() => {
-    if (started.current || snapshots === null || profile === null || plan === null || gated) {
-      return;
-    }
+    if (started.current || snapshots === null || profile === null || gated) return;
     started.current = true;
     void (async () => {
-      // Today's prices first: the snapshot refreshes every holding's quote,
-      // and the run below must see them or it measures yesterday.
       try {
         const snapshot = await ensureTodaysSnapshot({ snapshots, profile });
         if (snapshot !== null && alive.current) {
@@ -320,57 +323,11 @@ function usePlanMeasure(): {
       } catch (e) {
         if (alive.current) setRefreshError(e instanceof Error ? e.message : String(e));
       }
-      // The Plan page's final run. A cache hit answers at once; a run the
-      // snapshot scorer already started is the SAME runKey, which the run
-      // manager joins rather than repeats.
-      try {
-        const { runId } = await api.startRun({
-          scenario: scenarioForPlainRun(plan),
-          ...finalRunParams(profile.settings),
-        });
-        const done = await pollRun(
-          runId,
-          (p) => {
-            if (alive.current) setProgress(p.progress);
-          },
-          500,
-        );
-        if (!alive.current) return;
-        if (done.status !== 'done' || !done.result) throw new Error(done.error ?? 'Run failed');
-        setResult(done.result);
-      } catch (e) {
-        if (alive.current) setRunError(e instanceof Error ? e.message : String(e));
-      } finally {
-        if (alive.current) setProgress(null);
-      }
-      // What the plan supports: the snapshot scorer's max-spend solve, the
-      // same request (scoreRunner.spendRunRequest), so the same cache entry.
-      try {
-        const { runId } = await api.startRun({
-          scenario: { ...scenarioForPlainRun(plan), solver: { type: 'max_spend' } },
-          ...finalRunParams(profile.settings),
-        });
-        const done = await pollRun(
-          runId,
-          (p) => {
-            if (alive.current) setSpendProgress(p.progress);
-          },
-          500,
-        );
-        if (!alive.current) return;
-        if (done.status !== 'done' || !done.result) throw new Error(done.error ?? 'Solve failed');
-        setSpend(spendFromSolve(done.result.solverOutput?.answer));
-      } catch (e) {
-        if (alive.current) {
-          setSpend({ kind: 'reason', text: `Could not solve: ${e instanceof Error ? e.message : String(e)}` });
-        }
-      } finally {
-        if (alive.current) setSpendProgress(null);
-      }
     })();
-  }, [snapshots, profile, plan, gated]);
+  }, [snapshots, profile, gated]);
 
-  return { gated, loadError, result, progress, runError, refreshError, spend, spendProgress, plan };
+  const anchor = snapshots === null ? null : monthEndScoredSnapshot(snapshots, new Date());
+  return { gated, loadError, refreshError, anchor, scoring: !idle, plan };
 }
 
 export function DashboardPage(_props: PageProps) {
@@ -378,29 +335,37 @@ export function DashboardPage(_props: PageProps) {
   const { history, error: marketError } = useIndexHistory(proxyUrl);
   const m = usePlanMeasure();
 
-  const windows = history === null ? null : marketWindows(history.closes);
+  const windows = history === null ? null : marketWindows(closesToMonthEnd(history.closes, new Date()));
   const year = windows?.headline ?? null;
   const [three, five] = windows?.zoomOut.map((z) => z.result) ?? [null, null];
   const marketMuted =
     proxyUrl === null ? 'No market data source is configured.' : (marketError ?? 'Loading…');
+  // No fetch time here: it would only say "today", and the figures are
+  // month-end by design. The range under each figure names its dates.
   const asOf =
-    history === null
-      ? null
-      : `As of ${formatEtTimestamp(Date.parse(history.fetchedAt))}` +
-        (marketError === null ? '' : ` · ${marketError}`);
+    year === null ? null : `Updated monthly${marketError === null ? '' : ` · ${marketError}`}`;
 
   const retire = m.plan === null ? null : retirementDates(m.plan);
   const house = m.plan === null ? null : nextHouse(m.plan);
 
+  const score = m.anchor?.score ?? null;
+  const measured = m.anchor === null ? null : `Measured ${formatSnapshotDay(m.anchor.takenAt)} · updated monthly`;
   const planMuted = m.loadError
     ? m.loadError
     : m.gated
       ? DASHBOARD_FIRST_RUN
-      : m.runError
-        ? `Could not score the plan: ${m.runError}`
-        : m.progress !== null
-          ? `Scoring… ${Math.round(m.progress * 100)}%`
+      : m.scoring
+        ? 'Scoring…'
+        : m.refreshError
+          ? `Could not take today’s snapshot: ${m.refreshError}`
           : 'Loading…';
+  const spendYearly = score?.sustainableSpend;
+  const spend: SpendAnswer | null =
+    score === null
+      ? null
+      : spendYearly !== undefined
+        ? spendFromSolve(spendYearly)
+        : { kind: 'reason', text: score.sustainableSpendError ?? 'Not measured at month-end' };
 
   return (
     <>
@@ -409,7 +374,7 @@ export function DashboardPage(_props: PageProps) {
         <div className="dashGrid">
           <Card
             size="large"
-            label="S&P 500 · last 12 months"
+            label="S&P 500 · 12 months to month-end"
             ariaLabel="The market, last 12 months"
             value={
               year === null
@@ -425,14 +390,9 @@ export function DashboardPage(_props: PageProps) {
             size="large"
             label="Retirement plan"
             ariaLabel="The retirement plan"
-            value={m.result === null || m.gated ? null : formatPct(m.result.success, 1)}
+            value={score === null || m.gated ? null : formatPct(score.success, 1)}
             sub="chance the money lasts"
-            stamp={
-              m.result === null
-                ? null
-                : `${m.result.meta.paths.toLocaleString('en-US')} simulated futures, today’s prices` +
-                  (m.refreshError === null ? '' : ` · prices not refreshed: ${m.refreshError}`)
-            }
+            stamp={measured}
             muted={planMuted}
           />
           {[
@@ -456,21 +416,13 @@ export function DashboardPage(_props: PageProps) {
             label="The plan supports"
             ariaLabel="What the plan supports"
             value={
-              m.gated || m.spend?.kind !== 'value'
+              m.gated || spend?.kind !== 'value'
                 ? null
-                : `${formatUSD(monthlyFromYearly(m.spend.yearly))} / mo`
+                : `${formatUSD(monthlyFromYearly(spend.yearly))} / mo`
             }
-            sub={m.spend?.kind === 'value' ? `${formatUSD(m.spend.yearly)} a year` : null}
-            stamp={m.spend?.kind === 'value' ? 'At the plan’s success target, today’s prices' : null}
-            muted={
-              m.gated
-                ? DASHBOARD_FIRST_RUN
-                : m.spend?.kind === 'reason'
-                  ? m.spend.text
-                  : m.spendProgress !== null
-                    ? `Solving… ${Math.round(m.spendProgress * 100)}%`
-                    : 'Waiting for the score…'
-            }
+            sub={spend?.kind === 'value' ? `${formatUSD(spend.yearly)} a year` : null}
+            stamp={spend?.kind === 'value' ? measured : null}
+            muted={m.gated ? DASHBOARD_FIRST_RUN : spend?.kind === 'reason' ? spend.text : planMuted}
           />
           <Card
             size="input"
